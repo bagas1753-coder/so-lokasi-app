@@ -8,7 +8,8 @@
     "dev": "node --watch src/server.js",
     "test": "node --test tests/*.test.js",
     "backup": "node src/scripts/backup.js",
-    "clean": "node src/scripts/clean-data.js"
+    "clean": "node src/scripts/clean-data.js",
+    "tunnel": "node src/scripts/start-tunnel.js"
   },
   "engines": {
     "node": ">=22.5.0"

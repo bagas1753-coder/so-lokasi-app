@@ -22,3 +22,8 @@ data/backups/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Cloudflared executable
+cloudflared.exe
+cloudflared*.log
+public_url.txt
