@@ -1,0 +1,21 @@
+{
+  "name": "so-lokasi-app",
+  "version": "1.0.0",
+  "description": "Aplikasi Stock Opname Lokasi (SO Lokasi) - Web Mobile-First PWA dengan SQLite",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test tests/*.test.js",
+    "backup": "node src/scripts/backup.js",
+    "clean": "node src/scripts/clean-data.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "exceljs": "^4.4.0",
+    "express": "^5.1.0",
+    "html5-qrcode": "^2.3.8"
+  }
+}

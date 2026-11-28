@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="description" content="Aplikasi Stock Opname per Lokasi Rak Gudang (SO Lokasi)" />
+  <title>SO Lokasi — Stock Opname Gudang</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header (shown when logged in) -->
+    <header id="app-header" class="top-header hidden">
+      <div class="header-left">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/>
+            <path d="M7 8v8M11 8v8M14 8v8M17 8v8"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">SO Lokasi</div>
+          <div id="header-user-info" class="brand-subtitle"></div>
+        </div>
+      </div>
+
+      <nav id="desktop-nav" class="desktop-nav" aria-label="Menu Utama"></nav>
+
+      <div class="header-actions">
+        <button id="install-pwa-btn" type="button" class="btn btn-ghost btn-sm hidden" title="Pasang ke layar utama">
+          Pasang App
+        </button>
+        <button id="logout-btn" type="button" class="btn btn-outline-light btn-sm" aria-label="Logout">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+            <polyline points="16 17 21 12 16 7"/>
+            <line x1="21" y1="12" x2="9" y2="12"/>
+          </svg>
+          <span>Logout</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Global Toast / Alert Container -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <!-- Main Dynamic View -->
+    <main id="main-content" class="main-content">
+      <div class="loading-state">
+        <div class="spinner"></div>
+        <p>Memuat aplikasi...</p>
+      </div>
+    </main>
+
+    <!-- Bottom Mobile Navigation (shown when logged in) -->
+    <nav id="mobile-nav" class="mobile-nav hidden" aria-label="Navigasi Bawah"></nav>
+  </div>
+
+  <!-- Confirmation / Generic Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title" class="modal-title"></h3>
+        <button id="modal-close-btn" type="button" class="icon-btn" aria-label="Tutup">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <script src="/vendor/html5-qrcode.min.js" defer></script>
+  <script src="/app.js" defer></script>
+</body>
+</html>
