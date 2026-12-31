@@ -3,23 +3,21 @@ const { hashPassword } = require('../security');
 
 const ALLOWED_MANAGEABLE_ROLES = new Set(['admin', 'staff']);
 
-function listUsers(db) {
-  return db
-    .prepare(
-      `SELECT id, username, role, created_at
-       FROM users
-       ORDER BY CASE role WHEN 'master' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, username ASC`
-    )
-    .all()
-    .map((u) => ({
-      id: u.id,
-      username: u.username,
-      role: u.role,
-      createdAt: u.created_at,
-    }));
+async function listUsers(db) {
+  const rows = await db.all(
+    `SELECT id, username, role, created_at
+     FROM users
+     ORDER BY CASE role WHEN 'master' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, username ASC`
+  );
+  return rows.map((u) => ({
+    id: u.id,
+    username: u.username,
+    role: u.role,
+    createdAt: u.created_at,
+  }));
 }
 
-function createUser(db, { username, password, role }) {
+async function createUser(db, { username, password, role }) {
   const cleanUser = String(username ?? '').trim();
   const cleanPass = String(password ?? '');
   const cleanRole = String(role ?? '').trim().toLowerCase();
@@ -34,21 +32,26 @@ function createUser(db, { username, password, role }) {
     throw new AppError(400, 'Jabatan harus Admin atau Staff');
   }
 
-  const existing = db
-    .prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE')
-    .get(cleanUser);
+  const existing = await db.get(
+    'SELECT id FROM users WHERE LOWER(username) = LOWER(?)',
+    cleanUser
+  );
   if (existing) {
     throw new AppError(409, `User "${cleanUser}" sudah terdaftar`);
   }
 
   const passwordHash = hashPassword(cleanPass);
-  const res = db
-    .prepare('INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)')
-    .run(cleanUser, passwordHash, cleanRole);
+  const res = await db.run(
+    'INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)',
+    cleanUser,
+    passwordHash,
+    cleanRole
+  );
 
-  const created = db
-    .prepare('SELECT id, username, role, created_at FROM users WHERE id = ?')
-    .get(Number(res.lastInsertRowid));
+  const created = await db.get(
+    'SELECT id, username, role, created_at FROM users WHERE id = ?',
+    Number(res.lastInsertRowid)
+  );
 
   return {
     id: created.id,
@@ -58,10 +61,11 @@ function createUser(db, { username, password, role }) {
   };
 }
 
-function updateUser(db, { userId, password, role, actor }) {
-  const target = db
-    .prepare('SELECT id, username, role, created_at FROM users WHERE id = ?')
-    .get(userId);
+async function updateUser(db, { userId, password, role, actor }) {
+  const target = await db.get(
+    'SELECT id, username, role, created_at FROM users WHERE id = ?',
+    userId
+  );
 
   if (!target) {
     throw new AppError(404, 'User tidak ditemukan');
@@ -98,18 +102,15 @@ function updateUser(db, { userId, password, role, actor }) {
 
   if (hasPasswordUpdate) {
     const passwordHash = hashPassword(String(password));
-    db.prepare('UPDATE users SET password_hash = ?, role = ? WHERE id = ?').run(
-      passwordHash,
-      nextRole,
-      userId
-    );
+    await db.run('UPDATE users SET password_hash = ?, role = ? WHERE id = ?', passwordHash, nextRole, userId);
   } else {
-    db.prepare('UPDATE users SET role = ? WHERE id = ?').run(nextRole, userId);
+    await db.run('UPDATE users SET role = ? WHERE id = ?', nextRole, userId);
   }
 
-  const updated = db
-    .prepare('SELECT id, username, role, created_at FROM users WHERE id = ?')
-    .get(userId);
+  const updated = await db.get(
+    'SELECT id, username, role, created_at FROM users WHERE id = ?',
+    userId
+  );
 
   return {
     id: updated.id,
@@ -119,10 +120,8 @@ function updateUser(db, { userId, password, role, actor }) {
   };
 }
 
-function deleteUser(db, { userId, actor }) {
-  const target = db
-    .prepare('SELECT id, username, role FROM users WHERE id = ?')
-    .get(userId);
+async function deleteUser(db, { userId, actor }) {
+  const target = await db.get('SELECT id, username, role FROM users WHERE id = ?', userId);
 
   if (!target) {
     throw new AppError(404, 'User tidak ditemukan');
@@ -134,9 +133,10 @@ function deleteUser(db, { userId, actor }) {
     throw new AppError(400, 'Tidak dapat menghapus akun yang sedang digunakan');
   }
 
-  const activeDraft = db
-    .prepare("SELECT id FROM so_sessions WHERE user_id = ? AND status = 'draft' LIMIT 1")
-    .get(userId);
+  const activeDraft = await db.get(
+    "SELECT id FROM so_sessions WHERE user_id = ? AND status = 'draft' LIMIT 1",
+    userId
+  );
   if (activeDraft) {
     throw new AppError(
       409,
@@ -144,7 +144,7 @@ function deleteUser(db, { userId, actor }) {
     );
   }
 
-  db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  await db.run('DELETE FROM users WHERE id = ?', userId);
   return { deleted: true, username: target.username };
 }
 

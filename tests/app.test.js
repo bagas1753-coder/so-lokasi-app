@@ -335,6 +335,21 @@ test('PRD End-to-End Flow: Auth, RBAC, Input Data 500+ SKU, SO Lock, Comparison,
     assert.equal(bulkRes.data.existingCount, 0);
     assert.equal(bulkRes.data.duplicateInInput, 2);
 
+    const barcodeMasterRes = await masterClient.request('/api/master/locations', {
+      method: 'POST',
+      body: {
+        locationCode: 'BARCODE-01',
+        skus: 'LESTARI240B~5756DG~7RTH05BK~6~167\n7rh rao bk\n7RhRaObK',
+      },
+    });
+    assert.equal(barcodeMasterRes.status, 201);
+    assert.equal(barcodeMasterRes.data.addedCount, 2);
+    assert.equal(barcodeMasterRes.data.duplicateInInput, 1);
+    const barcodeMaster = await adminClient.request(
+      `/api/master/locations/${barcodeMasterRes.data.locationId}`
+    );
+    assert.deepEqual(barcodeMaster.data.skus.map((item) => item.sku), ['7RTH05BK', '7RHRAOBK']);
+
     // Replacing data for the same rack uses the new input only
     const replaceRes = await masterClient.request('/api/master/locations', {
       method: 'POST',
@@ -395,10 +410,11 @@ test('PRD End-to-End Flow: Auth, RBAC, Input Data 500+ SKU, SO Lock, Comparison,
     // Staff scans SKUs
     const s1 = await staffClient.request(`/api/so/sessions/${sessionId}/scans`, {
       method: 'POST',
-      body: { sku: 'SKU-A' },
+      body: { sku: ' s k u - a ' },
     });
     assert.equal(s1.status, 201);
     assert.equal(s1.data.totalScans, 1);
+    assert.equal(s1.data.scan.sku, 'SKU-A');
 
     // Duplicate scan rejected
     const sDup = await staffClient.request(`/api/so/sessions/${sessionId}/scans`, {
@@ -458,6 +474,17 @@ test('PRD End-to-End Flow: Auth, RBAC, Input Data 500+ SKU, SO Lock, Comparison,
     // Verify report detail
     const repDetail = await staffClient.request(`/api/reports/${sessionId}`);
     assert.equal(repDetail.status, 200);
+    assert.deepEqual(repDetail.data.report.summary.validation, {
+      validated: 0,
+      pending: 4,
+      percentage: 0,
+    });
+    assert.deepEqual(repDetail.data.report.masterSkus, [
+      'SKU-A',
+      'SKU-B',
+      'SKU-MISSING',
+      'SKU-SHARED',
+    ]);
     const tidakSesuaiOther = repDetail.data.report.items.tidakSesuai.find(
       (x) => x.sku === 'SKU-OTHER'
     );
@@ -469,6 +496,69 @@ test('PRD End-to-End Flow: Auth, RBAC, Input Data 500+ SKU, SO Lock, Comparison,
     );
     assert.equal(tidakSesuaiUnk.expectedLocation, null);
     assert.equal(tidakSesuaiUnk.keterangan, 'Belum terdaftar di master');
+
+    const noteOther = await staffClient.request(
+      `/api/reports/${sessionId}/items/${tidakSesuaiOther.id}/note`,
+      { method: 'PATCH', body: { note: 'Ditemukan di rak R-02' } }
+    );
+    assert.equal(noteOther.status, 200);
+    const editSavedNote = await staffClient.request(
+      `/api/reports/${sessionId}/items/${tidakSesuaiOther.id}/note`,
+      { method: 'PATCH', body: { note: 'Ubah setelah simpan' } }
+    );
+    assert.equal(editSavedNote.status, 409);
+    const missingSku = repDetail.data.report.items.tidakAda.find((x) => x.sku === 'SKU-MISSING');
+    const noteMissing = await staffClient.request(
+      `/api/reports/${sessionId}/items/${missingSku.id}/note`,
+      { method: 'PATCH', body: { note: 'Perlu pengecekan stok' } }
+    );
+    assert.equal(noteMissing.status, 200);
+    const reportAfterNotes = await staffClient.request(`/api/reports/${sessionId}`);
+    assert.deepEqual(reportAfterNotes.data.report.summary.validation, {
+      validated: 2,
+      pending: 2,
+      percentage: 50,
+    });
+    assert.equal(
+      reportAfterNotes.data.report.items.tidakSesuai.find((x) => x.sku === 'SKU-OTHER').note,
+      'Ditemukan di rak R-02'
+    );
+    assert.equal(
+      reportAfterNotes.data.report.items.tidakAda.find((x) => x.sku === 'SKU-MISSING').note,
+      'Perlu pengecekan stok'
+    );
+    const reportsWithValidation = await staffClient.request('/api/reports');
+    const listedReport = reportsWithValidation.data.reports.find(
+      (report) => report.sessionId === sessionId
+    );
+    assert.deepEqual(listedReport.summary.validation, {
+      validated: 2,
+      pending: 2,
+      percentage: 50,
+    });
+    const reportsBySku = await staffClient.request('/api/reports?search=SKU-OTHER');
+    assert.equal(reportsBySku.status, 200);
+    assert.deepEqual(
+      reportsBySku.data.reports.map((report) => report.sessionId),
+      [sessionId]
+    );
+
+    const staffCannotMarkDone = await staffClient.request(
+      `/api/reports/${sessionId}/done`,
+      { method: 'PATCH' }
+    );
+    assert.equal(staffCannotMarkDone.status, 403);
+    const markDone = await adminClient.request(`/api/reports/${sessionId}/done`, {
+      method: 'PATCH',
+    });
+    assert.equal(markDone.status, 200);
+    assert.equal(markDone.data.report.isValidated, true);
+    assert.equal(markDone.data.report.validatedBy, 'admin1');
+    assert.ok(markDone.data.report.validatedAt);
+    const markDoneAgain = await masterClient.request(`/api/reports/${sessionId}/done`, {
+      method: 'PATCH',
+    });
+    assert.equal(markDoneAgain.status, 409);
 
     // After completion the location disappears from SO Lokasi.
     const completedList = await staffClient.request('/api/so/locations');
@@ -510,6 +600,14 @@ test('PRD End-to-End Flow: Auth, RBAC, Input Data 500+ SKU, SO Lock, Comparison,
     const r01Rep = reportsList.data.reports.find((r) => r.locationCode === 'R-01');
     assert.equal(r01Rep.sessionId, reStart.data.session.id);
     assert.equal(r01Rep.sessionCount, 2);
+    assert.equal(r01Rep.isValidated, false);
+
+    const markLatestDone = await masterClient.request(
+      `/api/reports/${reStart.data.session.id}/done`,
+      { method: 'PATCH' }
+    );
+    assert.equal(markLatestDone.status, 200);
+    assert.equal(markLatestDone.data.report.validatedBy, 'Bagas.kdy');
   });
 
   await t.test('6. Reports Export (.xlsx 3 sheets, .csv, all locations) and SQLite backup', async () => {

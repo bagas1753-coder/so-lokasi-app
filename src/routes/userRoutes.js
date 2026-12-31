@@ -15,12 +15,12 @@ function createUserRoutes(db, authMiddleware) {
   router.use(authMiddleware.authenticate);
   router.use(authMiddleware.requireRole('master', 'admin'));
 
-  router.get('/', (_req, res) => {
-    res.json({ users: userService.listUsers(db) });
+  router.get('/', async (_req, res) => {
+    res.json({ users: await userService.listUsers(db) });
   });
 
-  router.post('/', (req, res) => {
-    const user = userService.createUser(db, {
+  router.post('/', async (req, res) => {
+    const user = await userService.createUser(db, {
       username: req.body?.username,
       password: req.body?.password,
       role: req.body?.role,
@@ -28,9 +28,9 @@ function createUserRoutes(db, authMiddleware) {
     res.status(201).json({ user });
   });
 
-  router.put('/:id', (req, res) => {
+  router.put('/:id', async (req, res) => {
     const userId = parseId(req.params.id);
-    const user = userService.updateUser(db, {
+    const user = await userService.updateUser(db, {
       userId,
       password: req.body?.password,
       role: req.body?.role,
@@ -39,9 +39,9 @@ function createUserRoutes(db, authMiddleware) {
     res.json({ user });
   });
 
-  router.delete('/:id', (req, res) => {
+  router.delete('/:id', async (req, res) => {
     const userId = parseId(req.params.id);
-    const result = userService.deleteUser(db, { userId, actor: req.user });
+    const result = await userService.deleteUser(db, { userId, actor: req.user });
     res.json(result);
   });
 

@@ -25,13 +25,13 @@ function createMasterRoutes(db, authMiddleware) {
     });
   });
 
-  router.get('/locations', (req, res) => {
-    const locations = masterData.listMasterLocations(db, req.query.search || '');
+  router.get('/locations', async (req, res) => {
+    const locations = await masterData.listMasterLocations(db, req.query.search || '');
     res.json({ locations });
   });
 
-  router.post('/locations', (req, res) => {
-    const result = masterData.saveLocationSkus(db, {
+  router.post('/locations', async (req, res) => {
+    const result = await masterData.saveLocationSkus(db, {
       locationCode: req.body?.locationCode,
       rawSkus: req.body?.skus,
       userId: req.user.id,
@@ -39,29 +39,29 @@ function createMasterRoutes(db, authMiddleware) {
     res.status(201).json(result);
   });
 
-  router.get('/locations/:id', (req, res) => {
+  router.get('/locations/:id', async (req, res) => {
     const locationId = parseId(req.params.id);
-    const detail = masterData.getLocationDetail(db, locationId, req.query.search || '');
+    const detail = await masterData.getLocationDetail(db, locationId, req.query.search || '');
     res.json(detail);
   });
 
-  router.delete('/locations/:id/skus/:skuId', (req, res) => {
+  router.delete('/locations/:id/skus/:skuId', async (req, res) => {
     const locationId = parseId(req.params.id);
     const skuId = parseId(req.params.skuId);
-    const result = masterData.deleteLocationSku(db, locationId, skuId);
+    const result = await masterData.deleteLocationSku(db, locationId, skuId);
     res.json(result);
   });
 
-  router.put('/locations/:id/skus/:skuId', (req, res) => {
+  router.put('/locations/:id/skus/:skuId', async (req, res) => {
     const locationId = parseId(req.params.id);
     const skuId = parseId(req.params.skuId);
-    const result = masterData.updateLocationSku(db, locationId, skuId, req.body?.sku);
+    const result = await masterData.updateLocationSku(db, locationId, skuId, req.body?.sku);
     res.json(result);
   });
 
-  router.delete('/locations/:id', (req, res) => {
+  router.delete('/locations/:id', async (req, res) => {
     const locationId = parseId(req.params.id);
-    const result = masterData.deleteLocation(db, locationId);
+    const result = await masterData.deleteLocation(db, locationId);
     res.json(result);
   });
 

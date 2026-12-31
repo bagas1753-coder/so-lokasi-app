@@ -16,54 +16,98 @@ function extractDatePart(timestampStr) {
   return now.toISOString().slice(0, 10);
 }
 
+function getValidationSummary(tidakSesuai, tidakAda, validatedCount) {
+  const total = tidakSesuai + tidakAda;
+  const validated = Math.min(validatedCount, total);
+  return {
+    validated,
+    pending: total - validated,
+    percentage: total === 0 ? 100 : Math.round((validated / total) * 100),
+  };
+}
+
 /**
  * List the latest completed SO session per location, with optional search and date range filters.
  */
-function listReports(db, { search = '', dateFrom = '', dateTo = '' } = {}) {
+async function listReports(db, { search = '', dateFrom = '', dateTo = '' } = {}) {
   const q = String(search ?? '').trim();
   const from = String(dateFrom ?? '').trim();
   const to = String(dateTo ?? '').trim();
 
-  const rows = db
-    .prepare(
-      `WITH latest_sessions AS (
-         SELECT s.*,
-                ROW_NUMBER() OVER (
-                  PARTITION BY s.location_id
-                  ORDER BY s.finished_at DESC, s.id DESC
-                ) AS rn,
-                COUNT(*) OVER (PARTITION BY s.location_id) AS session_count
-         FROM so_sessions s
-         WHERE s.status = 'selesai'
+  const rows = await db.all(
+    `WITH latest_sessions AS (
+       SELECT s.*,
+              ROW_NUMBER() OVER (
+                PARTITION BY s.location_id
+                ORDER BY s.finished_at DESC, s.id DESC
+              ) AS rn,
+              COUNT(*) OVER (PARTITION BY s.location_id) AS session_count
+       FROM so_sessions s
+       WHERE s.status = 'selesai'
+     )
+     SELECT
+       ls.id AS session_id,
+       ls.location_id,
+       l.code AS location_code,
+       COALESCE(u.username, NULLIF(ls.officer_username, ''), 'Petugas') AS officer_username,
+       ls.started_at,
+       ls.finished_at,
+       ls.validated_at,
+       ls.validated_by,
+       ls.session_count,
+       SUM(CASE WHEN r.status = 'sesuai' THEN 1 ELSE 0 END) AS sesuai_count,
+       SUM(CASE WHEN r.status = 'tidak_sesuai' THEN 1 ELSE 0 END) AS tidak_sesuai_count,
+       SUM(CASE WHEN r.status = 'tidak_ada' THEN 1 ELSE 0 END) AS tidak_ada_count,
+       SUM(CASE
+         WHEN r.status IN ('tidak_sesuai', 'tidak_ada')
+           AND LENGTH(TRIM(COALESCE(r.note, ''))) > 0
+         THEN 1 ELSE 0
+       END) AS validated_count
+     FROM latest_sessions ls
+     JOIN locations l ON l.id = ls.location_id
+     LEFT JOIN users u ON u.id = ls.user_id
+     LEFT JOIN so_results r ON r.session_id = ls.id
+     WHERE ls.rn = 1
+       AND (
+         ? = ''
+         OR LOWER(l.code) LIKE LOWER(?)
+         OR LOWER(COALESCE(u.username, ls.officer_username)) LIKE LOWER(?)
+         OR EXISTS (
+           SELECT 1
+           FROM so_results sr
+           WHERE sr.session_id = ls.id AND LOWER(sr.sku) LIKE LOWER(?)
+         )
+         OR EXISTS (
+           SELECT 1
+           FROM so_session_master_skus sms
+           WHERE sms.session_id = ls.id AND LOWER(sms.sku) LIKE LOWER(?)
+         )
        )
-       SELECT
-         ls.id AS session_id,
-         ls.location_id,
-         l.code AS location_code,
-         COALESCE(u.username, NULLIF(ls.officer_username, ''), 'Petugas') AS officer_username,
-         ls.started_at,
-         ls.finished_at,
-         ls.session_count,
-         SUM(CASE WHEN r.status = 'sesuai' THEN 1 ELSE 0 END) AS sesuai_count,
-         SUM(CASE WHEN r.status = 'tidak_sesuai' THEN 1 ELSE 0 END) AS tidak_sesuai_count,
-         SUM(CASE WHEN r.status = 'tidak_ada' THEN 1 ELSE 0 END) AS tidak_ada_count
-       FROM latest_sessions ls
-       JOIN locations l ON l.id = ls.location_id
-       LEFT JOIN users u ON u.id = ls.user_id
-       LEFT JOIN so_results r ON r.session_id = ls.id
-       WHERE ls.rn = 1
-         AND (? = '' OR l.code LIKE ? OR COALESCE(u.username, ls.officer_username) LIKE ?)
-         AND (? = '' OR date(ls.finished_at) >= date(?))
-         AND (? = '' OR date(ls.finished_at) <= date(?))
-       GROUP BY ls.id
-       ORDER BY ls.finished_at DESC, l.code ASC`
-    )
-    .all(q, `%${q}%`, `%${q}%`, from, from, to, to);
+       AND (? = '' OR SUBSTR(ls.finished_at, 1, 10) >= ?)
+       AND (? = '' OR SUBSTR(ls.finished_at, 1, 10) <= ?)
+     GROUP BY ls.id, ls.location_id, l.code, u.username, ls.officer_username,
+              ls.started_at, ls.finished_at, ls.validated_at, ls.validated_by, ls.session_count
+     ORDER BY ls.finished_at DESC, l.code ASC`,
+    q,
+    `%${q}%`,
+    `%${q}%`,
+    `%${q}%`,
+    `%${q}%`,
+    from,
+    from,
+    to,
+    to
+  );
 
   return rows.map((r) => {
     const sesuai = Number(r.sesuai_count || 0);
     const tidakSesuai = Number(r.tidak_sesuai_count || 0);
     const tidakAda = Number(r.tidak_ada_count || 0);
+    const validation = getValidationSummary(
+      tidakSesuai,
+      tidakAda,
+      Number(r.validated_count || 0)
+    );
     return {
       sessionId: r.session_id,
       locationId: r.location_id,
@@ -71,6 +115,9 @@ function listReports(db, { search = '', dateFrom = '', dateTo = '' } = {}) {
       officer: r.officer_username,
       startedAt: r.started_at,
       finishedAt: r.finished_at,
+      validatedAt: r.validated_at,
+      validatedBy: r.validated_by,
+      isValidated: Boolean(r.validated_at),
       sessionCount: Number(r.session_count),
       summary: {
         sesuai,
@@ -78,6 +125,7 @@ function listReports(db, { search = '', dateFrom = '', dateTo = '' } = {}) {
         tidakAda,
         totalScanned: sesuai + tidakSesuai,
         totalMaster: sesuai + tidakAda,
+        validation,
       },
     };
   });
@@ -86,31 +134,43 @@ function listReports(db, { search = '', dateFrom = '', dateTo = '' } = {}) {
 /**
  * Get full report details for a completed SO session.
  */
-function getReportDetail(db, sessionId) {
-  const session = db
-    .prepare(
-      `SELECT s.id, s.location_id, l.code AS location_code,
-              COALESCE(u.username, NULLIF(s.officer_username, ''), 'Petugas') AS officer_username,
-              s.status, s.started_at, s.finished_at
-       FROM so_sessions s
-       JOIN locations l ON l.id = s.location_id
-       LEFT JOIN users u ON u.id = s.user_id
-       WHERE s.id = ? AND s.status = 'selesai'`
-    )
-    .get(sessionId);
+async function getReportDetail(db, sessionId) {
+  const session = await db.get(
+    `SELECT s.id, s.location_id, l.code AS location_code,
+            COALESCE(u.username, NULLIF(s.officer_username, ''), 'Petugas') AS officer_username,
+            s.status, s.started_at, s.finished_at, s.validated_at, s.validated_by
+     FROM so_sessions s
+     JOIN locations l ON l.id = s.location_id
+     LEFT JOIN users u ON u.id = s.user_id
+     WHERE s.id = ? AND s.status = 'selesai'`,
+    sessionId
+  );
 
   if (!session) {
     throw new AppError(404, 'Laporan SO tidak ditemukan');
   }
 
-  const results = db
-    .prepare(
-      `SELECT id, sku, status, expected_location
-       FROM so_results
-       WHERE session_id = ?
-       ORDER BY id ASC`
-    )
-    .all(sessionId);
+  const results = await db.all(
+    `SELECT id, sku, status, expected_location, note
+     FROM so_results
+     WHERE session_id = ?
+     ORDER BY id ASC`,
+    sessionId
+  );
+  const masterSkuRows = await db.all(
+    `SELECT sku
+     FROM so_session_master_skus
+     WHERE session_id = ?
+     ORDER BY id ASC`,
+    sessionId
+  );
+  const masterSkus = masterSkuRows.map((row) => row.sku);
+  const reportMasterSkus =
+    masterSkus.length > 0
+      ? masterSkus
+      : results
+          .filter((row) => row.status === 'sesuai' || row.status === 'tidak_ada')
+          .map((row) => row.sku);
 
   const sesuai = [];
   const tidakSesuai = [];
@@ -119,21 +179,27 @@ function getReportDetail(db, sessionId) {
   for (const row of results) {
     if (row.status === 'sesuai') {
       sesuai.push({
+        id: row.id,
         sku: row.sku,
         keterangan: 'Sesuai lokasi',
+        note: row.note,
       });
     } else if (row.status === 'tidak_sesuai') {
       tidakSesuai.push({
+        id: row.id,
         sku: row.sku,
         expectedLocation: row.expected_location || null,
         keterangan: row.expected_location
           ? 'Terdaftar di lokasi lain'
           : 'Belum terdaftar di master',
+        note: row.note,
       });
     } else if (row.status === 'tidak_ada') {
       tidakAda.push({
+        id: row.id,
         sku: row.sku,
         keterangan: 'Tidak ditemukan saat scan di lokasi',
+        note: row.note,
       });
     }
   }
@@ -145,12 +211,21 @@ function getReportDetail(db, sessionId) {
     officer: session.officer_username,
     startedAt: session.started_at,
     finishedAt: session.finished_at,
+    validatedAt: session.validated_at,
+    validatedBy: session.validated_by,
+    isValidated: Boolean(session.validated_at),
+    masterSkus: reportMasterSkus,
     summary: {
       sesuai: sesuai.length,
       tidakSesuai: tidakSesuai.length,
       tidakAda: tidakAda.length,
       totalScanned: sesuai.length + tidakSesuai.length,
       totalMaster: sesuai.length + tidakAda.length,
+      validation: getValidationSummary(
+        tidakSesuai.length,
+        tidakAda.length,
+        [...tidakSesuai, ...tidakAda].filter((item) => item.note.trim()).length
+      ),
     },
     items: {
       sesuai,
@@ -158,6 +233,66 @@ function getReportDetail(db, sessionId) {
       tidakAda,
     },
   };
+}
+
+async function markReportDone(db, sessionId, username) {
+  const result = await db.run(
+    `UPDATE so_sessions
+     SET validated_at = datetime('now', 'localtime'), validated_by = ?
+     WHERE id = ? AND status = 'selesai' AND validated_at IS NULL`,
+    username,
+    sessionId
+  );
+
+  if (result.changes === 0) {
+    const session = await db.get(
+      'SELECT status, validated_at FROM so_sessions WHERE id = ?',
+      sessionId
+    );
+    if (!session || session.status !== 'selesai') {
+      throw new AppError(404, 'Laporan SO tidak ditemukan');
+    }
+    throw new AppError(409, 'Laporan ini sudah ditandai Done Revisi');
+  }
+
+  return getReportDetail(db, sessionId);
+}
+
+async function updateReportItemNote(db, sessionId, resultId, rawNote) {
+  if (typeof rawNote !== 'string') {
+    throw new AppError(400, 'Note wajib berupa teks');
+  }
+  const note = rawNote.trim();
+  if (!note) {
+    throw new AppError(400, 'Note wajib diisi');
+  }
+  if (note.length > 500) {
+    throw new AppError(400, 'Note maksimal 500 karakter');
+  }
+
+  const result = await db.run(
+    `UPDATE so_results
+     SET note = ?
+     WHERE id = ? AND session_id = ? AND status IN ('tidak_sesuai', 'tidak_ada')
+       AND note = ''`,
+    note,
+    resultId,
+    sessionId
+  );
+
+  if (result.changes === 0) {
+    const existing = await db.get(
+      `SELECT note FROM so_results
+       WHERE id = ? AND session_id = ? AND status IN ('tidak_sesuai', 'tidak_ada')`,
+      resultId,
+      sessionId
+    );
+    if (existing && existing.note) {
+      throw new AppError(409, 'Note untuk SKU ini sudah disimpan dan tidak dapat diubah');
+    }
+    throw new AppError(404, 'SKU Tidak Sesuai/Tidak Ada pada laporan ini tidak ditemukan');
+  }
+  return { id: resultId, note };
 }
 
 function styleHeaderRow(sheet) {
@@ -203,6 +338,7 @@ async function buildSingleReportExcel(report) {
     { header: 'SKU', key: 'sku', width: 28 },
     { header: 'Lokasi Seharusnya', key: 'expectedLocation', width: 24 },
     { header: 'Keterangan', key: 'keterangan', width: 32 },
+    { header: 'Note', key: 'note', width: 36 },
   ];
   styleHeaderRow(s2);
   report.items.tidakSesuai.forEach((item, i) => {
@@ -211,6 +347,7 @@ async function buildSingleReportExcel(report) {
       sku: item.sku,
       expectedLocation: item.expectedLocation || '-',
       keterangan: item.keterangan,
+      note: item.note,
     });
   });
 
@@ -220,6 +357,7 @@ async function buildSingleReportExcel(report) {
     { header: 'SKU', key: 'sku', width: 28 },
     { header: 'Lokasi Master', key: 'lokasi', width: 18 },
     { header: 'Keterangan', key: 'keterangan', width: 36 },
+    { header: 'Note', key: 'note', width: 36 },
   ];
   styleHeaderRow(s3);
   report.items.tidakAda.forEach((item, i) => {
@@ -228,6 +366,7 @@ async function buildSingleReportExcel(report) {
       sku: item.sku,
       lokasi: report.locationCode,
       keterangan: item.keterangan,
+      note: item.note,
     });
   });
 
@@ -276,6 +415,7 @@ async function buildAllReportsExcel(reports) {
     { header: 'SKU', key: 'sku', width: 28 },
     { header: 'Lokasi Seharusnya', key: 'expectedLocation', width: 24 },
     { header: 'Keterangan', key: 'keterangan', width: 32 },
+    { header: 'Note', key: 'note', width: 36 },
   ];
   styleHeaderRow(sTidakSesuai);
 
@@ -286,6 +426,7 @@ async function buildAllReportsExcel(reports) {
     { header: 'Petugas', key: 'petugas', width: 18 },
     { header: 'SKU', key: 'sku', width: 28 },
     { header: 'Keterangan', key: 'keterangan', width: 34 },
+    { header: 'Note', key: 'note', width: 36 },
   ];
   styleHeaderRow(sTidakAda);
 
@@ -318,6 +459,7 @@ async function buildAllReportsExcel(reports) {
         sku: item.sku,
         expectedLocation: item.expectedLocation || '-',
         keterangan: item.keterangan,
+        note: item.note,
       });
     });
 
@@ -328,6 +470,7 @@ async function buildAllReportsExcel(reports) {
         petugas: rep.officer,
         sku: item.sku,
         keterangan: item.keterangan,
+        note: item.note,
       });
     });
   });
@@ -351,21 +494,25 @@ function escapeCsvCell(value) {
  * Generate UTF-8 CSV with Status column for a single SO report.
  */
 function buildSingleReportCsv(report) {
-  const lines = [['Status', 'SKU', 'Lokasi Seharusnya', 'Keterangan'].map(escapeCsvCell).join(',')];
+  const lines = [['Status', 'SKU', 'Lokasi Seharusnya', 'Keterangan', 'Note'].map(escapeCsvCell).join(',')];
 
   for (const item of report.items.sesuai) {
-    lines.push(['Sesuai', item.sku, report.locationCode, item.keterangan].map(escapeCsvCell).join(','));
+    lines.push(
+      ['Sesuai', item.sku, report.locationCode, item.keterangan, item.note]
+        .map(escapeCsvCell)
+        .join(',')
+    );
   }
   for (const item of report.items.tidakSesuai) {
     lines.push(
-      ['Tidak Sesuai Lokasi', item.sku, item.expectedLocation || '-', item.keterangan]
+      ['Tidak Sesuai Lokasi', item.sku, item.expectedLocation || '-', item.keterangan, item.note]
         .map(escapeCsvCell)
         .join(',')
     );
   }
   for (const item of report.items.tidakAda) {
     lines.push(
-      ['Tidak Ada di Lokasi', item.sku, report.locationCode, item.keterangan]
+      ['Tidak Ada di Lokasi', item.sku, report.locationCode, item.keterangan, item.note]
         .map(escapeCsvCell)
         .join(',')
     );
@@ -381,6 +528,8 @@ function buildSingleReportCsv(report) {
 module.exports = {
   listReports,
   getReportDetail,
+  markReportDone,
+  updateReportItemNote,
   buildSingleReportExcel,
   buildAllReportsExcel,
   buildSingleReportCsv,

@@ -1,5 +1,6 @@
 const { AppError } = require('../errors');
 const { runInTransaction } = require('../db');
+const { normalizeSku } = require('../sku');
 
 /**
  * Parse multiline / tab / comma separated SKU text:
@@ -18,7 +19,7 @@ function parseSkuInput(rawInput) {
   let duplicateInInput = 0;
 
   for (const token of tokens) {
-    const cleaned = token.trim();
+    const cleaned = normalizeSku(token);
     if (!cleaned) continue;
     totalNonEmpty += 1;
     if (seen.has(cleaned)) {
@@ -39,7 +40,7 @@ function parseSkuInput(rawInput) {
 /**
  * Save master SKUs for a rack location. Appends new SKUs and skips duplicates.
  */
-function saveLocationSkus(db, { locationCode, rawSkus, userId }) {
+async function saveLocationSkus(db, { locationCode, rawSkus, userId }) {
   const code = String(locationCode ?? '').trim();
   if (!code) {
     throw new AppError(400, 'Lokasi rak wajib diisi');
@@ -50,38 +51,38 @@ function saveLocationSkus(db, { locationCode, rawSkus, userId }) {
     throw new AppError(400, 'Minimal 1 SKU harus diisi');
   }
 
-  return runInTransaction(db, () => {
-    let loc = db
-      .prepare('SELECT id, code FROM locations WHERE code = ? COLLATE NOCASE')
-      .get(code);
+  return runInTransaction(db, async (tx) => {
+    let loc = await tx.get(
+      'SELECT id, code FROM locations WHERE LOWER(code) = LOWER(?)',
+      code
+    );
 
     if (!loc) {
-      const insertLoc = db
-        .prepare('INSERT INTO locations (code) VALUES (?)')
-        .run(code);
+      const insertLoc = await tx.run('INSERT INTO locations (code) VALUES (?)', code);
       loc = { id: Number(insertLoc.lastInsertRowid), code };
     }
 
-    db.prepare(
-      'UPDATE locations SET master_revision = master_revision + 1 WHERE id = ?'
-    ).run(loc.id);
-    db.prepare(
-      "DELETE FROM so_sessions WHERE location_id = ? AND status = 'draft'"
-    ).run(loc.id);
-
-    db.prepare(
-      'DELETE FROM location_skus WHERE location_id = ?'
-    ).run(loc.id);
-
-    const insertSkuStmt = db.prepare(
-      'INSERT OR IGNORE INTO location_skus (location_id, sku, created_by) VALUES (?, ?, ?)'
+    await tx.run(
+      'UPDATE locations SET master_revision = master_revision + 1 WHERE id = ?',
+      loc.id
     );
+    await tx.run(
+      "DELETE FROM so_sessions WHERE location_id = ? AND status = 'draft'",
+      loc.id
+    );
+
+    await tx.run('DELETE FROM location_skus WHERE location_id = ?', loc.id);
 
     let addedCount = 0;
     let existingCount = 0;
 
     for (const sku of parsed.skus) {
-      const res = insertSkuStmt.run(loc.id, sku, userId);
+      const res = await tx.run(
+        'INSERT OR IGNORE INTO location_skus (location_id, sku, created_by) VALUES (?, ?, ?)',
+        loc.id,
+        sku,
+        userId
+      );
       if (res.changes > 0) {
         addedCount += 1;
       } else {
@@ -104,18 +105,18 @@ function saveLocationSkus(db, { locationCode, rawSkus, userId }) {
 /**
  * List all rack locations with registered master SKU counts.
  */
-function listMasterLocations(db, search = '') {
+async function listMasterLocations(db, search = '') {
   const q = String(search ?? '').trim();
-  const rows = db
-    .prepare(
-      `SELECT l.id, l.code, l.created_at, COUNT(ls.id) AS sku_count
-       FROM locations l
-       LEFT JOIN location_skus ls ON ls.location_id = l.id
-       WHERE (? = '' OR l.code LIKE ?)
-       GROUP BY l.id
-       ORDER BY l.code ASC`
-    )
-    .all(q, `%${q}%`);
+  const rows = await db.all(
+    `SELECT l.id, l.code, l.created_at, COUNT(ls.id) AS sku_count
+     FROM locations l
+     LEFT JOIN location_skus ls ON ls.location_id = l.id
+     WHERE (? = '' OR LOWER(l.code) LIKE LOWER(?))
+     GROUP BY l.id
+     ORDER BY l.code ASC`,
+    q,
+    `%${q}%`
+  );
 
   return rows.map((r) => ({
     id: r.id,
@@ -128,25 +129,24 @@ function listMasterLocations(db, search = '') {
 /**
  * Get master SKUs registered at a specific location.
  */
-function getLocationDetail(db, locationId, search = '') {
-  const loc = db
-    .prepare('SELECT id, code, created_at FROM locations WHERE id = ?')
-    .get(locationId);
+async function getLocationDetail(db, locationId, search = '') {
+  const loc = await db.get('SELECT id, code, created_at FROM locations WHERE id = ?', locationId);
 
   if (!loc) {
     throw new AppError(404, 'Lokasi tidak ditemukan');
   }
 
   const q = String(search ?? '').trim();
-  const skus = db
-    .prepare(
-      `SELECT ls.id, ls.sku, ls.created_at, u.username AS created_by
-       FROM location_skus ls
-       LEFT JOIN users u ON u.id = ls.created_by
-       WHERE ls.location_id = ? AND (? = '' OR ls.sku LIKE ?)
-       ORDER BY ls.id ASC`
-    )
-    .all(locationId, q, `%${q}%`);
+  const skus = await db.all(
+    `SELECT ls.id, ls.sku, ls.created_at, u.username AS created_by
+     FROM location_skus ls
+     LEFT JOIN users u ON u.id = ls.created_by
+     WHERE ls.location_id = ? AND (? = '' OR LOWER(ls.sku) LIKE LOWER(?))
+     ORDER BY ls.id ASC`,
+    locationId,
+    q,
+    `%${q}%`
+  );
 
   return {
     location: {
@@ -166,18 +166,22 @@ function getLocationDetail(db, locationId, search = '') {
 /**
  * Delete a single master SKU from a location.
  */
-function deleteLocationSku(db, locationId, skuId) {
-  const res = runInTransaction(db, () => {
-    const deleted = db
-      .prepare('DELETE FROM location_skus WHERE id = ? AND location_id = ?')
-      .run(skuId, locationId);
+async function deleteLocationSku(db, locationId, skuId) {
+  const res = await runInTransaction(db, async (tx) => {
+    const deleted = await tx.run(
+      'DELETE FROM location_skus WHERE id = ? AND location_id = ?',
+      skuId,
+      locationId
+    );
     if (deleted.changes > 0) {
-      db.prepare(
-        'UPDATE locations SET master_revision = master_revision + 1 WHERE id = ?'
-      ).run(locationId);
-      db.prepare(
-        "DELETE FROM so_sessions WHERE location_id = ? AND status = 'draft'"
-      ).run(locationId);
+      await tx.run(
+        'UPDATE locations SET master_revision = master_revision + 1 WHERE id = ?',
+        locationId
+      );
+      await tx.run(
+        "DELETE FROM so_sessions WHERE location_id = ? AND status = 'draft'",
+        locationId
+      );
     }
     return deleted;
   });
@@ -192,33 +196,40 @@ function deleteLocationSku(db, locationId, skuId) {
  * Rename a master SKU at a location.
  * Completed SO reports remain unchanged because they use materialized so_results.
  */
-function updateLocationSku(db, locationId, skuId, rawSku) {
-  const sku = String(rawSku ?? '').trim();
+async function updateLocationSku(db, locationId, skuId, rawSku) {
+  const sku = normalizeSku(rawSku);
   if (!sku) {
     throw new AppError(400, 'SKU baru wajib diisi');
   }
 
-  const current = db
-    .prepare('SELECT id, sku FROM location_skus WHERE id = ? AND location_id = ?')
-    .get(skuId, locationId);
+  const current = await db.get(
+    'SELECT id, sku FROM location_skus WHERE id = ? AND location_id = ?',
+    skuId,
+    locationId
+  );
   if (!current) {
     throw new AppError(404, 'Data SKU pada lokasi tersebut tidak ditemukan');
   }
 
   try {
-    runInTransaction(db, () => {
-      db.prepare(
-        'UPDATE location_skus SET sku = ? WHERE id = ? AND location_id = ?'
-      ).run(sku, skuId, locationId);
-      db.prepare(
-        'UPDATE locations SET master_revision = master_revision + 1 WHERE id = ?'
-      ).run(locationId);
-      db.prepare(
-        "DELETE FROM so_sessions WHERE location_id = ? AND status = 'draft'"
-      ).run(locationId);
+    await runInTransaction(db, async (tx) => {
+      await tx.run(
+        'UPDATE location_skus SET sku = ? WHERE id = ? AND location_id = ?',
+        sku,
+        skuId,
+        locationId
+      );
+      await tx.run(
+        'UPDATE locations SET master_revision = master_revision + 1 WHERE id = ?',
+        locationId
+      );
+      await tx.run(
+        "DELETE FROM so_sessions WHERE location_id = ? AND status = 'draft'",
+        locationId
+      );
     });
   } catch (err) {
-    if (String(err.message || '').includes('UNIQUE constraint failed')) {
+    if (err.code === '23505' || String(err.message || '').includes('UNIQUE constraint failed')) {
       throw new AppError(409, `SKU "${sku}" sudah terdaftar di lokasi ini`);
     }
     throw err;
@@ -230,24 +241,25 @@ function updateLocationSku(db, locationId, skuId, rawSku) {
 /**
  * Delete a location (only if no SO sessions reference it) or clear its master SKUs.
  */
-function deleteLocation(db, locationId) {
-  const loc = db.prepare('SELECT id, code FROM locations WHERE id = ?').get(locationId);
+async function deleteLocation(db, locationId) {
+  const loc = await db.get('SELECT id, code FROM locations WHERE id = ?', locationId);
   if (!loc) {
     throw new AppError(404, 'Lokasi tidak ditemukan');
   }
 
-  const sessionCount = db
-    .prepare('SELECT COUNT(*) AS cnt FROM so_sessions WHERE location_id = ?')
-    .get(locationId).cnt;
+  const sessionCountRow = await db.get(
+    'SELECT COUNT(*) AS cnt FROM so_sessions WHERE location_id = ?',
+    locationId
+  );
 
-  if (Number(sessionCount) > 0) {
+  if (Number(sessionCountRow.cnt) > 0) {
     throw new AppError(
       409,
       `Lokasi ${loc.code} sudah memiliki riwayat SO sehingga tidak dapat dihapus permanen. Anda dapat menghapus SKU-nya satu per satu.`
     );
   }
 
-  db.prepare('DELETE FROM locations WHERE id = ?').run(locationId);
+  await db.run('DELETE FROM locations WHERE id = ?', locationId);
   return { deleted: true, code: loc.code };
 }
 

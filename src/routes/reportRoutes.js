@@ -15,8 +15,8 @@ function createReportRoutes(db, authMiddleware) {
   router.use(authMiddleware.authenticate);
   router.use(authMiddleware.requireRole('master', 'admin', 'staff'));
 
-  router.get('/', (req, res) => {
-    const reports = reportService.listReports(db, {
+  router.get('/', async (req, res) => {
+    const reports = await reportService.listReports(db, {
       search: req.query.search || '',
       dateFrom: req.query.dateFrom || '',
       dateTo: req.query.dateTo || '',
@@ -25,7 +25,7 @@ function createReportRoutes(db, authMiddleware) {
   });
 
   router.get('/export/all', async (req, res) => {
-    const summaryList = reportService.listReports(db, {
+    const summaryList = await reportService.listReports(db, {
       search: req.query.search || '',
       dateFrom: req.query.dateFrom || '',
       dateTo: req.query.dateTo || '',
@@ -35,8 +35,8 @@ function createReportRoutes(db, authMiddleware) {
       throw new AppError(404, 'Tidak ada laporan SO untuk diunduh');
     }
 
-    const fullReports = summaryList.map((item) =>
-      reportService.getReportDetail(db, item.sessionId)
+    const fullReports = await Promise.all(
+      summaryList.map((item) => reportService.getReportDetail(db, item.sessionId))
     );
 
     const { buffer, filename } = await reportService.buildAllReportsExcel(fullReports);
@@ -48,16 +48,42 @@ function createReportRoutes(db, authMiddleware) {
     res.send(buffer);
   });
 
-  router.get('/:sessionId', (req, res) => {
+  router.get('/:sessionId', async (req, res) => {
     const sessionId = parseId(req.params.sessionId);
-    const report = reportService.getReportDetail(db, sessionId);
+    const report = await reportService.getReportDetail(db, sessionId);
     res.json({ report });
   });
+
+  router.patch('/:sessionId/items/:resultId/note', async (req, res) => {
+    const sessionId = parseId(req.params.sessionId);
+    const resultId = parseId(req.params.resultId);
+    const result = await reportService.updateReportItemNote(
+      db,
+      sessionId,
+      resultId,
+      req.body?.note
+    );
+    res.json(result);
+  });
+
+  router.patch(
+    '/:sessionId/done',
+    authMiddleware.requireRole('master', 'admin'),
+    async (req, res) => {
+      const sessionId = parseId(req.params.sessionId);
+      const report = await reportService.markReportDone(
+        db,
+        sessionId,
+        req.user.username
+      );
+      res.json({ report });
+    }
+  );
 
   router.get('/:sessionId/export', async (req, res) => {
     const sessionId = parseId(req.params.sessionId);
     const format = String(req.query.format || 'xlsx').toLowerCase();
-    const report = reportService.getReportDetail(db, sessionId);
+    const report = await reportService.getReportDetail(db, sessionId);
 
     if (format === 'csv') {
       const { buffer, filename } = reportService.buildSingleReportCsv(report);

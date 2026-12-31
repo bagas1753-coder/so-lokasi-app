@@ -1,63 +1,62 @@
 const { AppError } = require('../errors');
 const { runInTransaction } = require('../db');
+const { normalizeSku } = require('../sku');
 
 /**
  * List locations with SO status: Belum SO, Sedang SO (draft lock), or Sudah SO (last finished date).
  */
-function listSoLocations(db, { search = '', currentUserId }) {
+async function listSoLocations(db, { search = '', currentUserId }) {
   const q = String(search ?? '').trim();
 
-  const rows = db
-    .prepare(
-      `SELECT
-         l.id,
-         l.code,
-         l.master_revision,
-         (SELECT COUNT(*) FROM location_skus ls WHERE ls.location_id = l.id) AS master_sku_count,
-         d.id AS draft_session_id,
-         d.user_id AS draft_user_id,
-         du.username AS draft_username,
-         d.started_at AS draft_started_at,
-         (SELECT COUNT(*) FROM so_scans sc WHERE sc.session_id = d.id) AS draft_scan_count,
-         f.id AS last_session_id,
-         f.finished_at AS last_finished_at,
-         f.master_revision AS last_master_revision,
-         fu.username AS last_username
-       FROM locations l
-       LEFT JOIN so_sessions d
-         ON d.location_id = l.id AND d.status = 'draft'
-       LEFT JOIN users du
-         ON du.id = d.user_id
-       LEFT JOIN so_sessions f
-         ON f.id = (
-           SELECT s2.id
-           FROM so_sessions s2
-           WHERE s2.location_id = l.id AND s2.status = 'selesai'
-           ORDER BY s2.finished_at DESC, s2.id DESC
-           LIMIT 1
-         )
-       LEFT JOIN users fu
-         ON fu.id = f.user_id
-       WHERE (? = '' OR l.code LIKE ?)
-         AND NOT EXISTS (
-           SELECT 1
-           FROM so_sessions completed
-           WHERE completed.location_id = l.id
-             AND completed.status = 'selesai'
-             AND completed.master_revision = l.master_revision
-         )
-       ORDER BY l.code ASC`
-    )
-    .all(q, `%${q}%`);
+  const rows = await db.all(
+    `SELECT
+       l.id,
+       l.code,
+       l.master_revision,
+       (SELECT COUNT(*) FROM location_skus ls WHERE ls.location_id = l.id) AS master_sku_count,
+       d.id AS draft_session_id,
+       d.user_id AS draft_user_id,
+       du.username AS draft_username,
+       d.started_at AS draft_started_at,
+       (SELECT COUNT(*) FROM so_scans sc WHERE sc.session_id = d.id) AS draft_scan_count,
+       f.id AS last_session_id,
+       f.finished_at AS last_finished_at,
+       f.master_revision AS last_master_revision,
+       fu.username AS last_username
+     FROM locations l
+     LEFT JOIN so_sessions d
+       ON d.location_id = l.id AND d.status = 'draft'
+     LEFT JOIN users du
+       ON du.id = d.user_id
+     LEFT JOIN so_sessions f
+       ON f.id = (
+         SELECT s2.id
+         FROM so_sessions s2
+         WHERE s2.location_id = l.id AND s2.status = 'selesai'
+         ORDER BY s2.finished_at DESC, s2.id DESC
+         LIMIT 1
+       )
+     LEFT JOIN users fu
+       ON fu.id = f.user_id
+     WHERE (? = '' OR LOWER(l.code) LIKE LOWER(?))
+       AND NOT EXISTS (
+         SELECT 1
+         FROM so_sessions completed
+         WHERE completed.location_id = l.id
+           AND completed.status = 'selesai'
+           AND completed.master_revision = l.master_revision
+       )
+     ORDER BY l.code ASC`,
+    q,
+    `%${q}%`
+  );
 
   // Also ensure fallback to officer_username if user was later deleted
-  const fallbackRows = db
-    .prepare(
-      `SELECT id, officer_username FROM so_sessions WHERE id IN (
-         SELECT id FROM so_sessions WHERE status = 'selesai' OR status = 'draft'
-       )`
-    )
-    .all();
+  const fallbackRows = await db.all(
+    `SELECT id, officer_username FROM so_sessions WHERE id IN (
+       SELECT id FROM so_sessions WHERE status = 'selesai' OR status = 'draft'
+     )`
+  );
   const officerFallback = new Map(fallbackRows.map((x) => [x.id, x.officer_username]));
 
   return rows.map((r) => {
@@ -95,50 +94,53 @@ function listSoLocations(db, { search = '', currentUserId }) {
   });
 }
 
-function ensureSessionMasterSnapshot(db, sessionId, locationId) {
-  const session = db
-    .prepare('SELECT master_snapshot_at FROM so_sessions WHERE id = ?')
-    .get(sessionId);
+async function ensureSessionMasterSnapshot(db, sessionId, locationId) {
+  const session = await db.get(
+    'SELECT master_snapshot_at FROM so_sessions WHERE id = ?',
+    sessionId
+  );
   if (!session || session.master_snapshot_at) return;
 
-  return runInTransaction(db, () => {
-    const recheck = db
-      .prepare('SELECT master_snapshot_at FROM so_sessions WHERE id = ?')
-      .get(sessionId);
+  return runInTransaction(db, async (tx) => {
+    const recheck = await tx.get(
+      'SELECT master_snapshot_at FROM so_sessions WHERE id = ?',
+      sessionId
+    );
     if (recheck?.master_snapshot_at) return;
 
-    db.prepare(
-      'DELETE FROM so_session_master_skus WHERE session_id = ?'
-    ).run(sessionId);
+    await tx.run('DELETE FROM so_session_master_skus WHERE session_id = ?', sessionId);
 
-    const masterRows = db
-      .prepare('SELECT sku FROM location_skus WHERE location_id = ? ORDER BY id ASC')
-      .all(locationId);
-    const insertSnapshot = db.prepare(
-      'INSERT OR IGNORE INTO so_session_master_skus (session_id, sku) VALUES (?, ?)'
+    const masterRows = await tx.all(
+      'SELECT sku FROM location_skus WHERE location_id = ? ORDER BY id ASC',
+      locationId
     );
     for (const row of masterRows) {
-      insertSnapshot.run(sessionId, row.sku);
+      await tx.run(
+        'INSERT OR IGNORE INTO so_session_master_skus (session_id, sku) VALUES (?, ?)',
+        sessionId,
+        row.sku
+      );
     }
 
-    db.prepare(
-      "UPDATE so_sessions SET master_snapshot_at = datetime('now', 'localtime') WHERE id = ?"
-    ).run(sessionId);
+    await tx.run(
+      "UPDATE so_sessions SET master_snapshot_at = datetime('now', 'localtime') WHERE id = ?",
+      sessionId
+    );
   });
 }
 
-function buildSessionPayload(db, sessionRow) {
-  const scans = db
-    .prepare(
-      'SELECT id, sku, scanned_at FROM so_scans WHERE session_id = ? ORDER BY id ASC'
-    )
-    .all(sessionRow.id);
+async function buildSessionPayload(db, sessionRow) {
+  const scans = await db.all(
+    'SELECT id, sku, scanned_at FROM so_scans WHERE session_id = ? ORDER BY id ASC',
+    sessionRow.id
+  );
 
-  ensureSessionMasterSnapshot(db, sessionRow.id, sessionRow.location_id);
+  await ensureSessionMasterSnapshot(db, sessionRow.id, sessionRow.location_id);
 
-  const masterCountRow = db
-    .prepare('SELECT COUNT(*) AS cnt FROM so_session_master_skus WHERE session_id = ?')
-    .get(sessionRow.id);
+  const masterCountRow = await db.get(
+    'SELECT COUNT(*) AS cnt FROM so_session_master_skus WHERE session_id = ?',
+    sessionRow.id
+  );
 
   return {
     id: sessionRow.id,
@@ -163,29 +165,29 @@ function buildSessionPayload(db, sessionRow) {
  * Start a new draft SO session for a location, or resume the current user's existing draft.
  * Blocks concurrent users with 409 Conflict (location lock).
  */
-function openOrResumeSession(db, { locationId, userId }) {
-  const loc = db.prepare('SELECT id, code, master_revision FROM locations WHERE id = ?').get(locationId);
+async function openOrResumeSession(db, { locationId, userId }) {
+  const loc = await db.get('SELECT id, code, master_revision FROM locations WHERE id = ?', locationId);
   if (!loc) {
     throw new AppError(404, 'Lokasi tidak ditemukan');
   }
 
   let sessionId;
   try {
-    sessionId = runInTransaction(db, () => {
-      const existingDraft = db
-        .prepare(
-          `SELECT s.id, s.user_id, s.master_revision, u.username
-           FROM so_sessions s
-           JOIN users u ON u.id = s.user_id
-           WHERE s.location_id = ? AND s.status = 'draft'`
-        )
-        .get(locationId);
+    sessionId = await runInTransaction(db, async (tx) => {
+      const existingDraft = await tx.get(
+        `SELECT s.id, s.user_id, s.master_revision, u.username
+         FROM so_sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.location_id = ? AND s.status = 'draft'`,
+        locationId
+      );
 
       if (existingDraft) {
         if (existingDraft.master_revision !== loc.master_revision) {
-          db.prepare(
-            "DELETE FROM so_sessions WHERE location_id = ? AND status = 'draft'"
-          ).run(locationId);
+          await tx.run(
+            "DELETE FROM so_sessions WHERE location_id = ? AND status = 'draft'",
+            locationId
+          );
         } else {
           if (existingDraft.user_id !== userId) {
             throw new AppError(
@@ -197,11 +199,13 @@ function openOrResumeSession(db, { locationId, userId }) {
         }
       }
 
-      const completed = db.prepare(
+      const completed = await tx.get(
         `SELECT id FROM so_sessions
          WHERE location_id = ? AND status = 'selesai' AND master_revision = ?
-         LIMIT 1`
-      ).get(locationId, loc.master_revision);
+         LIMIT 1`,
+        locationId,
+        loc.master_revision
+      );
       if (completed) {
         throw new AppError(
           409,
@@ -209,20 +213,22 @@ function openOrResumeSession(db, { locationId, userId }) {
         );
       }
 
-      const userRow = db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
+      const userRow = await tx.get('SELECT username FROM users WHERE id = ?', userId);
       const officerUsername = userRow ? userRow.username : '';
 
-      const insertRes = db
-        .prepare(
-          `INSERT INTO so_sessions (location_id, user_id, officer_username, master_revision, status)
-           VALUES (?, ?, ?, ?, 'draft')`
-        )
-        .run(locationId, userId, officerUsername, loc.master_revision);
+      const insertRes = await tx.run(
+        `INSERT INTO so_sessions (location_id, user_id, officer_username, master_revision, status)
+         VALUES (?, ?, ?, ?, 'draft')`,
+        locationId,
+        userId,
+        officerUsername,
+        loc.master_revision
+      );
       return Number(insertRes.lastInsertRowid);
     });
   } catch (err) {
     if (err instanceof AppError) throw err;
-    if (String(err.message || '').includes('UNIQUE constraint failed')) {
+    if (err.code === '23505' || String(err.message || '').includes('UNIQUE constraint failed')) {
       throw new AppError(
         409,
         `Lokasi ${loc.code} sedang dibuka oleh petugas lain.`
@@ -231,15 +237,14 @@ function openOrResumeSession(db, { locationId, userId }) {
     throw err;
   }
 
-  const fullRow = db
-    .prepare(
-      `SELECT s.*, l.code AS location_code, COALESCE(u.username, s.officer_username, 'Petugas') AS username
-       FROM so_sessions s
-       JOIN locations l ON l.id = s.location_id
-       LEFT JOIN users u ON u.id = s.user_id
-       WHERE s.id = ?`
-    )
-    .get(sessionId);
+  const fullRow = await db.get(
+    `SELECT s.*, l.code AS location_code, COALESCE(u.username, s.officer_username, 'Petugas') AS username
+     FROM so_sessions s
+     JOIN locations l ON l.id = s.location_id
+     LEFT JOIN users u ON u.id = s.user_id
+     WHERE s.id = ?`,
+    sessionId
+  );
 
   return buildSessionPayload(db, fullRow);
 }
@@ -247,16 +252,15 @@ function openOrResumeSession(db, { locationId, userId }) {
 /**
  * Fetch an active draft session for the owner.
  */
-function getSession(db, { sessionId, userId }) {
-  const row = db
-    .prepare(
-      `SELECT s.*, l.code AS location_code, COALESCE(u.username, s.officer_username, 'Petugas') AS username
-       FROM so_sessions s
-       JOIN locations l ON l.id = s.location_id
-       LEFT JOIN users u ON u.id = s.user_id
-       WHERE s.id = ?`
-    )
-    .get(sessionId);
+async function getSession(db, { sessionId, userId }) {
+  const row = await db.get(
+    `SELECT s.*, l.code AS location_code, COALESCE(u.username, s.officer_username, 'Petugas') AS username
+     FROM so_sessions s
+     JOIN locations l ON l.id = s.location_id
+     LEFT JOIN users u ON u.id = s.user_id
+     WHERE s.id = ?`,
+    sessionId
+  );
 
   if (!row) {
     throw new AppError(404, 'Sesi SO tidak ditemukan');
@@ -274,21 +278,20 @@ function getSession(db, { sessionId, userId }) {
 /**
  * Record a scanned SKU into an active draft session. Rejects duplicate scans in the same session.
  */
-function addScan(db, { sessionId, sku, userId }) {
-  const cleanedSku = String(sku ?? '').trim();
+async function addScan(db, { sessionId, sku, userId }) {
+  const cleanedSku = normalizeSku(sku);
   if (!cleanedSku) {
     throw new AppError(400, 'SKU tidak boleh kosong');
   }
 
-  const session = db
-    .prepare(
-      `SELECT s.id, s.user_id, s.status, l.code AS location_code, u.username
-       FROM so_sessions s
-       JOIN locations l ON l.id = s.location_id
-       JOIN users u ON u.id = s.user_id
-       WHERE s.id = ?`
-    )
-    .get(sessionId);
+  const session = await db.get(
+    `SELECT s.id, s.user_id, s.status, l.code AS location_code, u.username
+     FROM so_sessions s
+     JOIN locations l ON l.id = s.location_id
+     JOIN users u ON u.id = s.user_id
+     WHERE s.id = ?`,
+    sessionId
+  );
 
   if (!session) {
     throw new AppError(404, 'Sesi SO tidak ditemukan');
@@ -304,17 +307,21 @@ function addScan(db, { sessionId, sku, userId }) {
   }
 
   try {
-    const insertRes = db
-      .prepare('INSERT INTO so_scans (session_id, sku) VALUES (?, ?)')
-      .run(sessionId, cleanedSku);
+    const insertRes = await db.run(
+      'INSERT INTO so_scans (session_id, sku) VALUES (?, ?)',
+      sessionId,
+      cleanedSku
+    );
 
-    const newScan = db
-      .prepare('SELECT id, sku, scanned_at FROM so_scans WHERE id = ?')
-      .get(Number(insertRes.lastInsertRowid));
+    const newScan = await db.get(
+      'SELECT id, sku, scanned_at FROM so_scans WHERE id = ?',
+      Number(insertRes.lastInsertRowid)
+    );
 
-    const countRow = db
-      .prepare('SELECT COUNT(*) AS cnt FROM so_scans WHERE session_id = ?')
-      .get(sessionId);
+    const countRow = await db.get(
+      'SELECT COUNT(*) AS cnt FROM so_scans WHERE session_id = ?',
+      sessionId
+    );
 
     const total = Number(countRow.cnt);
     return {
@@ -327,10 +334,12 @@ function addScan(db, { sessionId, sku, userId }) {
       totalScans: total,
     };
   } catch (err) {
-    if (String(err.message || '').includes('UNIQUE constraint failed')) {
-      const existingScan = db
-        .prepare('SELECT id, sku, scanned_at FROM so_scans WHERE session_id = ? AND sku = ?')
-        .get(sessionId, cleanedSku);
+    if (err.code === '23505' || String(err.message || '').includes('UNIQUE constraint failed')) {
+      const existingScan = await db.get(
+        'SELECT id, sku, scanned_at FROM so_scans WHERE session_id = ? AND sku = ?',
+        sessionId,
+        cleanedSku
+      );
       throw new AppError(409, `SKU "${cleanedSku}" sudah di-scan (duplikat)`, {
         duplicate: true,
         existingScan,
@@ -343,10 +352,8 @@ function addScan(db, { sessionId, sku, userId }) {
 /**
  * Remove an accidentally scanned SKU before final save.
  */
-function deleteScan(db, { sessionId, scanId, userId }) {
-  const session = db
-    .prepare('SELECT id, user_id, status FROM so_sessions WHERE id = ?')
-    .get(sessionId);
+async function deleteScan(db, { sessionId, scanId, userId }) {
+  const session = await db.get('SELECT id, user_id, status FROM so_sessions WHERE id = ?', sessionId);
 
   if (!session) {
     throw new AppError(404, 'Sesi SO tidak ditemukan');
@@ -358,17 +365,13 @@ function deleteScan(db, { sessionId, scanId, userId }) {
     throw new AppError(403, 'Anda tidak berhak mengubah sesi SO petugas lain');
   }
 
-  const res = db
-    .prepare('DELETE FROM so_scans WHERE id = ? AND session_id = ?')
-    .run(scanId, sessionId);
+  const res = await db.run('DELETE FROM so_scans WHERE id = ? AND session_id = ?', scanId, sessionId);
 
   if (res.changes === 0) {
     throw new AppError(404, 'Item scan tidak ditemukan');
   }
 
-  const countRow = db
-    .prepare('SELECT COUNT(*) AS cnt FROM so_scans WHERE session_id = ?')
-    .get(sessionId);
+  const countRow = await db.get('SELECT COUNT(*) AS cnt FROM so_scans WHERE session_id = ?', sessionId);
 
   return { deleted: true, totalScans: Number(countRow.cnt) };
 }
@@ -378,15 +381,14 @@ function deleteScan(db, { sessionId, scanId, userId }) {
  * - Owner can cancel only if 0 scans exist (e.g., opened wrong location).
  * - Admin/Master can force-release any stuck draft lock if a staff member is unavailable.
  */
-function releaseDraftSession(db, { sessionId, actor }) {
-  const session = db
-    .prepare(
-      `SELECT s.id, s.user_id, s.status, l.code AS location_code
-       FROM so_sessions s
-       JOIN locations l ON l.id = s.location_id
-       WHERE s.id = ?`
-    )
-    .get(sessionId);
+async function releaseDraftSession(db, { sessionId, actor }) {
+  const session = await db.get(
+    `SELECT s.id, s.user_id, s.status, l.code AS location_code
+     FROM so_sessions s
+     JOIN locations l ON l.id = s.location_id
+     WHERE s.id = ?`,
+    sessionId
+  );
 
   if (!session) {
     throw new AppError(404, 'Sesi SO tidak ditemukan');
@@ -395,9 +397,11 @@ function releaseDraftSession(db, { sessionId, actor }) {
     throw new AppError(400, 'Hanya sesi draft yang dapat dilepas');
   }
 
-  const scanCount = Number(
-    db.prepare('SELECT COUNT(*) AS cnt FROM so_scans WHERE session_id = ?').get(sessionId).cnt
+  const scanCountRow = await db.get(
+    'SELECT COUNT(*) AS cnt FROM so_scans WHERE session_id = ?',
+    sessionId
   );
+  const scanCount = Number(scanCountRow.cnt);
 
   const isPrivileged = actor.role === 'master' || actor.role === 'admin';
   const isEmptyOwnerCancel = session.user_id === actor.id && scanCount === 0;
@@ -409,7 +413,7 @@ function releaseDraftSession(db, { sessionId, actor }) {
     );
   }
 
-  db.prepare('DELETE FROM so_sessions WHERE id = ? AND status = ?').run(sessionId, 'draft');
+  await db.run('DELETE FROM so_sessions WHERE id = ? AND status = ?', sessionId, 'draft');
   return { released: true, locationCode: session.location_code };
 }
 
@@ -417,16 +421,15 @@ function releaseDraftSession(db, { sessionId, actor }) {
  * Finalize SO session atomically: compare scanned SKUs against master location SKUs,
  * materialize so_results, and mark session status as 'selesai'.
  */
-function finishSession(db, { sessionId, userId }) {
-  return runInTransaction(db, () => {
-    const session = db
-      .prepare(
-        `SELECT s.id, s.location_id, s.user_id, s.status, s.master_snapshot_at, l.code AS location_code
-         FROM so_sessions s
-         JOIN locations l ON l.id = s.location_id
-         WHERE s.id = ?`
-      )
-      .get(sessionId);
+async function finishSession(db, { sessionId, userId }) {
+  return runInTransaction(db, async (tx) => {
+    const session = await tx.get(
+      `SELECT s.id, s.location_id, s.user_id, s.status, s.master_snapshot_at, l.code AS location_code
+       FROM so_sessions s
+       JOIN locations l ON l.id = s.location_id
+       WHERE s.id = ?`,
+      sessionId
+    );
 
     if (!session) {
       throw new AppError(404, 'Sesi SO tidak ditemukan');
@@ -438,40 +441,34 @@ function finishSession(db, { sessionId, userId }) {
       throw new AppError(403, 'Hanya petugas yang membuka sesi ini yang dapat menyelesaikannya');
     }
 
-    const scannedRows = db
-      .prepare('SELECT sku FROM so_scans WHERE session_id = ? ORDER BY id ASC')
-      .all(sessionId);
-    const scannedSet = new Set(scannedRows.map((r) => r.sku));
+    const scannedRows = await tx.all(
+      'SELECT sku FROM so_scans WHERE session_id = ? ORDER BY id ASC',
+      sessionId
+    );
+    const scannedSet = new Set(scannedRows.map((r) => normalizeSku(r.sku)).filter(Boolean));
 
     if (!session.master_snapshot_at) {
-      const masterAtStart = db
-        .prepare('SELECT sku FROM location_skus WHERE location_id = ? ORDER BY id ASC')
-        .all(session.location_id);
-      const insertSnapshot = db.prepare(
-        'INSERT OR IGNORE INTO so_session_master_skus (session_id, sku) VALUES (?, ?)'
+      const masterAtStart = await tx.all(
+        'SELECT sku FROM location_skus WHERE location_id = ? ORDER BY id ASC',
+        session.location_id
       );
       for (const row of masterAtStart) {
-        insertSnapshot.run(sessionId, row.sku);
+        await tx.run(
+          'INSERT OR IGNORE INTO so_session_master_skus (session_id, sku) VALUES (?, ?)',
+          sessionId,
+          row.sku
+        );
       }
-      db.prepare(
-        "UPDATE so_sessions SET master_snapshot_at = datetime('now', 'localtime') WHERE id = ?"
-      ).run(sessionId);
+      await tx.run(
+        "UPDATE so_sessions SET master_snapshot_at = datetime('now', 'localtime') WHERE id = ?",
+        sessionId
+      );
     }
-    const masterRows = db
-      .prepare('SELECT sku FROM so_session_master_skus WHERE session_id = ? ORDER BY id ASC')
-      .all(sessionId);
-    const masterSet = new Set(masterRows.map((r) => r.sku));
-
-    const insertResultStmt = db.prepare(
-      'INSERT INTO so_results (session_id, sku, status, expected_location) VALUES (?, ?, ?, ?)'
+    const masterRows = await tx.all(
+      'SELECT sku FROM so_session_master_skus WHERE session_id = ? ORDER BY id ASC',
+      sessionId
     );
-    const findOtherLocsStmt = db.prepare(
-      `SELECT l.code
-       FROM location_skus ls
-       JOIN locations l ON l.id = ls.location_id
-       WHERE ls.sku = ? AND ls.location_id != ?
-       ORDER BY l.code ASC`
-    );
+    const masterSet = new Set(masterRows.map((r) => normalizeSku(r.sku)).filter(Boolean));
 
     let sesuaiCount = 0;
     let tidakSesuaiCount = 0;
@@ -479,34 +476,58 @@ function finishSession(db, { sessionId, userId }) {
 
     for (const sku of scannedSet) {
       if (masterSet.has(sku)) {
-        insertResultStmt.run(sessionId, sku, 'sesuai', null);
+        await tx.run(
+          'INSERT INTO so_results (session_id, sku, status, expected_location) VALUES (?, ?, ?, ?)',
+          sessionId,
+          sku,
+          'sesuai',
+          null
+        );
         sesuaiCount += 1;
       } else {
-        const otherLocs = findOtherLocsStmt
-          .all(sku, session.location_id)
-          .map((r) => r.code);
+        const otherLocRows = await tx.all(
+          `SELECT l.code
+           FROM location_skus ls
+           JOIN locations l ON l.id = ls.location_id
+           WHERE ls.sku = ? AND ls.location_id != ?
+           ORDER BY l.code ASC`,
+          sku,
+          session.location_id
+        );
+        const otherLocs = otherLocRows.map((r) => r.code);
         const expectedLoc = otherLocs.length > 0 ? otherLocs.join(', ') : null;
-        insertResultStmt.run(sessionId, sku, 'tidak_sesuai', expectedLoc);
+        await tx.run(
+          'INSERT INTO so_results (session_id, sku, status, expected_location) VALUES (?, ?, ?, ?)',
+          sessionId,
+          sku,
+          'tidak_sesuai',
+          expectedLoc
+        );
         tidakSesuaiCount += 1;
       }
     }
 
     for (const sku of masterSet) {
       if (!scannedSet.has(sku)) {
-        insertResultStmt.run(sessionId, sku, 'tidak_ada', null);
+        await tx.run(
+          'INSERT INTO so_results (session_id, sku, status, expected_location) VALUES (?, ?, ?, ?)',
+          sessionId,
+          sku,
+          'tidak_ada',
+          null
+        );
         tidakAdaCount += 1;
       }
     }
 
-    db.prepare(
+    await tx.run(
       `UPDATE so_sessions
        SET status = 'selesai', finished_at = datetime('now', 'localtime')
-       WHERE id = ?`
-    ).run(sessionId);
+       WHERE id = ?`,
+      sessionId
+    );
 
-    const updated = db
-      .prepare('SELECT finished_at FROM so_sessions WHERE id = ?')
-      .get(sessionId);
+    const updated = await tx.get('SELECT finished_at FROM so_sessions WHERE id = ?', sessionId);
 
     return {
       sessionId,

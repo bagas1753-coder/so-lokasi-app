@@ -35,7 +35,8 @@ function createAuthRoutes(db, config, authMiddleware) {
     });
   }
 
-  router.post('/login', (req, res, next) => {
+  router.post('/login', async (req, res, next) => {
+    try {
     const username = String(req.body?.username ?? '').trim();
     const password = String(req.body?.password ?? '');
     let clientIp = '127.0.0.1';
@@ -61,9 +62,10 @@ function createAuthRoutes(db, config, authMiddleware) {
       );
     }
 
-    const user = db
-      .prepare('SELECT id, username, password_hash, role, created_at FROM users WHERE username = ? COLLATE NOCASE')
-      .get(username);
+    const user = await db.get(
+      'SELECT id, username, password_hash, role, created_at FROM users WHERE LOWER(username) = LOWER(?)',
+      username
+    );
 
     let passwordValid = false;
     if (user) {
@@ -107,6 +109,9 @@ function createAuthRoutes(db, config, authMiddleware) {
         createdAt: user.created_at,
       },
     });
+    } catch (err) {
+      return next(err);
+    }
   });
 
   router.post('/logout', (req, res) => {

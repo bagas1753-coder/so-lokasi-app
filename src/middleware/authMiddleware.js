@@ -4,30 +4,32 @@ const { AppError } = require('../errors');
 const SESSION_COOKIE_NAME = 'so_session';
 
 function createAuthMiddleware(db, config) {
-  function authenticate(req, _res, next) {
-    const cookies = parseCookies(req.headers.cookie);
-    const token = cookies[SESSION_COOKIE_NAME];
-    const payload = verifySessionToken(token, config.sessionSecret);
+  async function authenticate(req, _res, next) {
+    try {
+      const cookies = parseCookies(req.headers.cookie);
+      const token = cookies[SESSION_COOKIE_NAME];
+      const payload = verifySessionToken(token, config.sessionSecret);
 
-    if (!payload) {
-      return next(new AppError(401, 'Silakan login terlebih dahulu'));
+      if (!payload) {
+        return next(new AppError(401, 'Silakan login terlebih dahulu'));
+      }
+
+      const user = await db.get('SELECT id, username, role, created_at FROM users WHERE id = ?', payload.uid);
+
+      if (!user) {
+        return next(new AppError(401, 'Sesi tidak valid, silakan login ulang'));
+      }
+
+      req.user = {
+        id: user.id,
+        username: user.username,
+        role: user.role,
+        createdAt: user.created_at,
+      };
+      return next();
+    } catch (err) {
+      return next(err);
     }
-
-    const user = db
-      .prepare('SELECT id, username, role, created_at FROM users WHERE id = ?')
-      .get(payload.uid);
-
-    if (!user) {
-      return next(new AppError(401, 'Sesi tidak valid, silakan login ulang'));
-    }
-
-    req.user = {
-      id: user.id,
-      username: user.username,
-      role: user.role,
-      createdAt: user.created_at,
-    };
-    return next();
   }
 
   function requireRole(...allowedRoles) {

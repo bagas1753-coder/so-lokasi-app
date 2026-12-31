@@ -889,6 +889,10 @@ body.logged-out {
   margin-bottom: 12px;
 }
 
+.report-tab-bar {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
 .tab-btn {
   border: none;
   background: transparent;
@@ -1110,6 +1114,10 @@ body.logged-out {
 }
 
 @media (max-width: 767px) {
+  .report-tab-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   body.logged-out .main-content {
     min-height: 100vh;
   }

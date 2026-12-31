@@ -14,7 +14,9 @@
     reportSearch: '',
     reportDateFrom: '',
     reportDateTo: '',
+    reportStatusFilter: 'pending',
     reports: [],
+    validationSchemaWarningShown: false,
     activeReport: null,
     activeReportTab: 'sesuai',
     users: [],
@@ -49,6 +51,25 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  function uppercaseInputValue(input, removeWhitespace = false) {
+    const normalize = (value) => {
+      const upperValue = value.toUpperCase();
+      return removeWhitespace ? upperValue.replace(/\s+/g, '') : upperValue;
+    };
+    const upperValue = normalize(input.value);
+    if (upperValue === input.value) return;
+    const selectionStart = input.selectionStart;
+    const selectionEnd = input.selectionEnd;
+    const normalizedStart =
+      selectionStart === null ? null : normalize(input.value.slice(0, selectionStart)).length;
+    const normalizedEnd =
+      selectionEnd === null ? null : normalize(input.value.slice(0, selectionEnd)).length;
+    input.value = upperValue;
+    if (normalizedStart !== null && normalizedEnd !== null) {
+      input.setSelectionRange(normalizedStart, normalizedEnd);
+    }
   }
 
   function roleLabel(role) {
@@ -156,7 +177,13 @@
     const skus = [];
     let duplicateInInput = 0;
     for (const token of tokens) {
-      const cleaned = token.trim();
+      const value = token.trim();
+      const cleaned = (value.includes('~')
+        ? String(value.split('~')[2] ?? '').trim()
+        : value
+      )
+        .replace(/\s+/g, '')
+        .toUpperCase();
       if (!cleaned) continue;
       if (seen.has(cleaned)) {
         duplicateInInput += 1;
@@ -744,8 +771,8 @@
       <div class="so-scan-bar">
         <form id="sku-scan-form" autocomplete="off">
           <div class="scan-input-group">
-            <input id="sku-scan-input" type="text" class="input" placeholder="Scan / ketik SKU lalu Enter..." autofocus enterkeyhint="done" />
-            <button type="submit" id="sku-add-btn" class="btn btn-primary">Save</button>
+            <input id="sku-scan-input" type="text" class="input" placeholder="Scan barcode otomatis, atau ketik SKU lalu tekan Tambah" autofocus enterkeyhint="done" />
+            <button type="submit" class="btn btn-primary">Tambah SKU</button>
           </div>
         </form>
         <div class="scan-tools-row">
@@ -813,13 +840,26 @@
     }
 
     let scanBusy = false;
+    let scanTimer = null;
+    const scanKeyTiming = { startedAt: 0, lastAt: 0, count: 0, totalInterval: 0 };
+    const scanQueue = [];
+    function resetScanKeyTiming() {
+      scanKeyTiming.startedAt = 0;
+      scanKeyTiming.lastAt = 0;
+      scanKeyTiming.count = 0;
+      scanKeyTiming.totalInterval = 0;
+    }
+
     async function submitSku(rawSku) {
-      const cleaned = String(rawSku ?? '').trim();
+      const cleaned = String(rawSku ?? '').trim().toUpperCase();
       if (!cleaned) {
         scanInput.focus();
         return;
       }
-      if (scanBusy) return;
+      if (scanBusy) {
+        scanQueue.push(cleaned);
+        return;
+      }
       scanBusy = true;
 
       try {
@@ -844,14 +884,53 @@
         }
       } finally {
         scanBusy = false;
-        scanInput.value = '';
         scanInput.focus();
+        if (scanQueue.length > 0) submitSku(scanQueue.shift());
       }
     }
 
     scanForm.addEventListener('submit', (e) => {
       e.preventDefault();
-      submitSku(scanInput.value);
+      clearTimeout(scanTimer);
+      const rawSku = scanInput.value;
+      scanInput.value = '';
+      resetScanKeyTiming();
+      submitSku(rawSku);
+    });
+
+    scanInput.addEventListener('keydown', (e) => {
+      if (e.key.length === 1) {
+        const now = performance.now();
+        const interval = scanKeyTiming.lastAt ? now - scanKeyTiming.lastAt : 0;
+        if (!scanKeyTiming.lastAt || interval > 120) {
+          scanKeyTiming.startedAt = now;
+          scanKeyTiming.count = 1;
+          scanKeyTiming.totalInterval = 0;
+        } else {
+          scanKeyTiming.count += 1;
+          scanKeyTiming.totalInterval += interval;
+        }
+        scanKeyTiming.lastAt = now;
+      } else if (!['Shift', 'Control', 'Alt'].includes(e.key)) {
+        resetScanKeyTiming();
+      }
+    });
+
+    scanInput.addEventListener('input', () => {
+      uppercaseInputValue(scanInput, true);
+      clearTimeout(scanTimer);
+      scanTimer = setTimeout(() => {
+        const isScannerInput =
+          scanKeyTiming.count >= 4 &&
+          scanKeyTiming.lastAt - scanKeyTiming.startedAt <= 1200 &&
+          scanKeyTiming.totalInterval / (scanKeyTiming.count - 1) <= 35;
+        resetScanKeyTiming();
+        if (!isScannerInput) return;
+
+        const rawSku = scanInput.value;
+        scanInput.value = '';
+        submitSku(rawSku);
+      }, 180);
     });
 
     async function startCamera() {
@@ -900,7 +979,18 @@
         camStatus.textContent = 'Kamera aktif. Arahkan ke barcode SKU.';
       } catch (err) {
         state.cameraActive = false;
-        camStatus.textContent = `Gagal membuka kamera: ${err?.message || err}`;
+        const errorMessage = String(err?.message || err);
+        if (err?.name === 'NotAllowedError' || /NotAllowedError|permission denied/i.test(errorMessage)) {
+          camStatus.textContent =
+            'Izin kamera ditolak. Izinkan Kamera untuk situs ini melalui setelan situs browser, lalu coba lagi.';
+          showToast(
+            'Buka setelan situs di browser, ubah izin Kamera menjadi Izinkan, lalu tekan Scan Kamera lagi.',
+            'warning',
+            6500
+          );
+          return;
+        }
+        camStatus.textContent = `Gagal membuka kamera: ${errorMessage}`;
       }
     }
 
@@ -987,22 +1077,72 @@
     return qs ? `?${qs}` : '';
   }
 
+  function getReportValidationSummary(report) {
+    const validation = report?.summary?.validation;
+    if (validation) return validation;
+
+    const { items } = report || {};
+    if (!Array.isArray(items?.tidakSesuai) || !Array.isArray(items?.tidakAda)) {
+      return null;
+    }
+
+    const findings = [...items.tidakSesuai, ...items.tidakAda];
+    const validated = findings.filter(
+      (item) => typeof item.note === 'string' && item.note.trim()
+    ).length;
+    return {
+      validated,
+      pending: findings.length - validated,
+      percentage: findings.length === 0 ? 100 : Math.round((validated / findings.length) * 100),
+    };
+  }
+
+  function getReportMasterSkus(report) {
+    if (Array.isArray(report?.masterSkus) && report.masterSkus.length > 0) {
+      return report.masterSkus;
+    }
+
+    const sesuaiSkus = Array.isArray(report?.items?.sesuai)
+      ? report.items.sesuai.map((item) => item.sku)
+      : [];
+    const tidakAdaSkus = Array.isArray(report?.items?.tidakAda)
+      ? report.items.tidakAda.map((item) => item.sku)
+      : [];
+    return [...sesuaiSkus, ...tidakAdaSkus];
+  }
+
   function renderReportListItems() {
     const container = document.getElementById('reports-list-container');
     if (!container) return;
 
-    if (state.reports.length === 0) {
+    const isDone = state.reportStatusFilter === 'done';
+    const visibleReports = state.reports.filter((report) =>
+      isDone ? report.isValidated : !report.isValidated
+    );
+
+    if (visibleReports.length === 0) {
       container.innerHTML = `
         <div class="empty-state">
-          <p style="margin:0;font-weight:700;">Belum ada laporan SO</p>
-          <p style="margin:6px 0 0;font-size:13px;">Laporan akan muncul setelah sesi SO diselesaikan dengan Save.</p>
+          <p style="margin:0;font-weight:700;">${
+            state.reports.length === 0
+              ? 'Belum ada laporan SO'
+              : isDone
+              ? 'Belum ada laporan Done Revisi'
+              : 'Semua laporan sudah divalidasi'
+          }</p>
+          ${
+            state.reports.length === 0
+              ? '<p style="margin:6px 0 0;font-size:13px;">Laporan akan muncul setelah sesi SO diselesaikan dengan Save.</p>'
+              : ''
+          }
         </div>`;
       return;
     }
 
-    container.innerHTML = state.reports
-      .map(
-        (rep) => `
+    container.innerHTML = visibleReports
+      .map((rep) => {
+        const validation = getReportValidationSummary(rep);
+        return `
       <div class="list-card clickable" data-open-report="${rep.sessionId}">
         <div class="list-card-top">
           <div>
@@ -1010,21 +1150,87 @@
             <div class="meta-line">${esc(formatDateTime(rep.finishedAt))} • Petugas: <strong>${esc(
               rep.officer
             )}</strong></div>
+            ${
+              rep.isValidated
+                ? `<div class="meta-line">Divalidasi ${esc(
+                    formatDateTime(rep.validatedAt)
+                  )} • <strong>${esc(rep.validatedBy)}</strong></div>`
+                : ''
+            }
           </div>
-          <span class="badge badge-slate">Total Scan: ${rep.summary.totalScanned}</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="badge ${
+              rep.isValidated ? 'badge-green' : 'badge-amber'
+            }">${rep.isValidated ? 'Done Revisi' : 'Belum Revisi'}</span>
+            <span class="badge badge-slate">Total Scan: ${rep.summary.totalScanned}</span>
+            ${
+              !rep.isValidated &&
+              (state.user.role === 'admin' || state.user.role === 'master')
+                ? `<button type="button" class="btn btn-success btn-sm" data-report-done="${rep.sessionId}">Done</button>`
+                : ''
+            }
+          </div>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;">
           <span class="badge badge-green">Sesuai: ${rep.summary.sesuai}</span>
           <span class="badge badge-amber">Tidak Sesuai: ${rep.summary.tidakSesuai}</span>
           <span class="badge badge-red">Tidak Ada: ${rep.summary.tidakAda}</span>
+          ${
+            validation
+              ? `<span class="badge badge-blue">Validasi: ${validation.percentage}%</span>
+                 <span class="badge badge-green">Sudah divalidasi: ${validation.validated}</span>
+                 <span class="badge badge-amber">Belum divalidasi: ${validation.pending}</span>`
+              : '<span class="badge badge-amber" title="Perbarui server untuk memuat data validasi">Data validasi belum tersedia</span>'
+          }
         </div>
       </div>`
-      )
+      })
       .join('');
 
     container.querySelectorAll('[data-open-report]').forEach((card) => {
       card.addEventListener('click', () => {
         openReportDetail(Number(card.dataset.openReport));
+      });
+    });
+
+    container.querySelectorAll('[data-report-done]').forEach((button) => {
+      button.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const report = visibleReports.find(
+          (item) => item.sessionId === Number(button.dataset.reportDone)
+        );
+        if (!report) return;
+
+        const confirmed = await confirmDialog({
+          title: 'Tandai laporan selesai?',
+          message: `Laporan lokasi ${report.locationCode} akan dipindahkan ke Done Revisi.`,
+          confirmLabel: 'Done',
+          confirmClass: 'btn-success',
+        });
+        if (!confirmed) return;
+
+        button.disabled = true;
+        button.textContent = 'Menyimpan...';
+        try {
+          const data = await api(`/api/reports/${report.sessionId}/done`, {
+            method: 'PATCH',
+          });
+          Object.assign(report, {
+            isValidated: data.report.isValidated,
+            validatedAt: data.report.validatedAt,
+            validatedBy: data.report.validatedBy,
+          });
+          state.reportStatusFilter = 'done';
+          document.querySelectorAll('[data-report-status]').forEach((tab) =>
+            tab.classList.toggle('active', tab.dataset.reportStatus === 'done')
+          );
+          renderReportListItems();
+          showToast(`Laporan ${report.locationCode} dipindahkan ke Done Revisi`, 'success');
+        } catch (err) {
+          button.disabled = false;
+          button.textContent = 'Done';
+          showToast(err.message, 'error');
+        }
       });
     });
   }
@@ -1034,6 +1240,16 @@
       const qs = buildReportQueryParams();
       const data = await api(`/api/reports${qs}`);
       state.reports = data.reports;
+      if (
+        !state.validationSchemaWarningShown &&
+        state.reports.some((report) => !getReportValidationSummary(report))
+      ) {
+        showToast(
+          'Data validasi belum tersedia dari server. Restart server aplikasi untuk memuat pembaruan.',
+          'warning'
+        );
+        state.validationSchemaWarningShown = true;
+      }
       renderReportListItems();
     } catch (err) {
       if (err.status !== 401) showToast(err.message, 'error');
@@ -1064,7 +1280,7 @@
 
       <div class="card" style="padding:12px;">
         <div class="search-row">
-          <input id="report-search-input" type="search" class="input" placeholder="Cari lokasi atau petugas..." value="${esc(
+          <input id="report-search-input" type="search" class="input" placeholder="Cari lokasi, petugas, atau SKU..." value="${esc(
             state.reportSearch
           )}" />
         </div>
@@ -1080,6 +1296,15 @@
         </div>
       </div>
 
+      <div class="tab-bar">
+        <button type="button" class="tab-btn ${
+          state.reportStatusFilter === 'pending' ? 'active' : ''
+        }" data-report-status="pending">Belum Revisi</button>
+        <button type="button" class="tab-btn ${
+          state.reportStatusFilter === 'done' ? 'active' : ''
+        }" data-report-status="done">Done Revisi</button>
+      </div>
+
       <div id="reports-list-container" class="item-list">
         <div class="loading-state"><div class="spinner"></div><p>Memuat laporan...</p></div>
       </div>
@@ -1088,6 +1313,16 @@
     const searchInput = document.getElementById('report-search-input');
     const dateFromInput = document.getElementById('report-date-from');
     const dateToInput = document.getElementById('report-date-to');
+
+    document.querySelectorAll('[data-report-status]').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        state.reportStatusFilter = tab.dataset.reportStatus;
+        document.querySelectorAll('[data-report-status]').forEach((item) =>
+          item.classList.toggle('active', item === tab)
+        );
+        renderReportListItems();
+      });
+    });
 
     let timer = null;
     function scheduleReload() {
@@ -1123,8 +1358,33 @@
     const rep = state.activeReport;
     const container = document.getElementById('report-tab-content');
     if (!rep || !container) return;
+    const masterSkus = getReportMasterSkus(rep);
 
-    if (state.activeReportTab === 'sesuai') {
+    if (state.activeReportTab === 'master_skus') {
+      if (masterSkus.length === 0) {
+        container.innerHTML = `<div class="empty-state">Tidak ada SKU master yang terdaftar untuk lokasi ini.</div>`;
+        return;
+      }
+      container.innerHTML = `
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>No</th><th>SKU Input Data (Master)</th></tr>
+            </thead>
+            <tbody>
+              ${masterSkus
+                .map(
+                  (sku, i) => `
+                <tr>
+                  <td>${i + 1}</td>
+                  <td class="mono" style="font-weight:700;">${esc(sku)}</td>
+                </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>`;
+    } else if (state.activeReportTab === 'sesuai') {
       if (rep.items.sesuai.length === 0) {
         container.innerHTML = `<div class="empty-state">Tidak ada SKU berstatus Sesuai.</div>`;
         return;
@@ -1133,7 +1393,7 @@
         <div class="data-table-wrap">
           <table class="data-table">
             <thead>
-              <tr><th>No</th><th>SKU</th><th>Keterangan</th></tr>
+              <tr><th>No</th><th>SKU Input</th><th>Keterangan</th></tr>
             </thead>
             <tbody>
               ${rep.items.sesuai
@@ -1158,7 +1418,7 @@
         <div class="data-table-wrap">
           <table class="data-table">
             <thead>
-              <tr><th>SKU</th><th>Lokasi Seharusnya</th><th>Keterangan</th></tr>
+              <tr><th>SKU Input</th><th>Lokasi Seharusnya</th><th>Keterangan</th><th>Note</th></tr>
             </thead>
             <tbody>
               ${rep.items.tidakSesuai
@@ -1172,6 +1432,16 @@
                       : '<span style="color:var(--text-soft);">-</span>'
                   }</td>
                   <td><span class="badge badge-amber">${esc(it.keterangan)}</span></td>
+                  <td>${it.note
+                    ? `<span>${esc(it.note)}</span>`
+                    : `
+                    <div class="search-row" style="margin:0;gap:6px;min-width:240px;">
+                      <input type="text" class="input" maxlength="500" placeholder="Tulis note..." data-report-note="${it.id}" />
+                      <button type="button" class="btn btn-primary btn-xs" data-save-report-note="${
+                        it.id
+                      }">Simpan</button>
+                    </div>`}
+                  </td>
                 </tr>`
                 )
                 .join('')}
@@ -1187,7 +1457,7 @@
         <div class="data-table-wrap">
           <table class="data-table">
             <thead>
-              <tr><th>No</th><th>SKU</th><th>Keterangan</th></tr>
+              <tr><th>No</th><th>SKU Input</th><th>SKU Master</th><th>Keterangan</th><th>Note</th></tr>
             </thead>
             <tbody>
               ${rep.items.tidakAda
@@ -1195,8 +1465,19 @@
                   (it, i) => `
                 <tr>
                   <td>${i + 1}</td>
+                  <td style="color:var(--text-soft);">-</td>
                   <td class="mono" style="font-weight:700;">${esc(it.sku)}</td>
                   <td><span class="badge badge-red">${esc(it.keterangan)}</span></td>
+                  <td>${it.note
+                    ? `<span>${esc(it.note)}</span>`
+                    : `
+                    <div class="search-row" style="margin:0;gap:6px;min-width:240px;">
+                      <input type="text" class="input" maxlength="500" placeholder="Tulis note..." data-report-note="${it.id}" />
+                      <button type="button" class="btn btn-primary btn-xs" data-save-report-note="${
+                        it.id
+                      }">Simpan</button>
+                    </div>`}
+                  </td>
                 </tr>`
                 )
                 .join('')}
@@ -1204,6 +1485,42 @@
           </table>
         </div>`;
     }
+
+    container.querySelectorAll('[data-save-report-note]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const resultId = Number(button.dataset.saveReportNote);
+        const input = container.querySelector(`[data-report-note="${resultId}"]`);
+        button.disabled = true;
+        button.textContent = 'Menyimpan...';
+        try {
+          const result = await api(
+            `/api/reports/${rep.sessionId}/items/${resultId}/note`,
+            {
+              method: 'PATCH',
+              body: { note: input.value },
+            }
+          );
+          const item = [...rep.items.tidakSesuai, ...rep.items.tidakAda].find(
+            (entry) => entry.id === result.id
+          );
+          if (item) item.note = result.note;
+          const validation = getReportValidationSummary(rep);
+          if (validation) {
+            rep.summary.validation = validation;
+            const listedReport = state.reports.find(
+              (report) => report.sessionId === rep.sessionId
+            );
+            if (listedReport) listedReport.summary.validation = validation;
+          }
+          renderReportDetailView();
+          showToast(`Note untuk SKU "${item?.sku || ''}" tersimpan`, 'success');
+        } catch (err) {
+          button.textContent = 'Simpan';
+          button.disabled = false;
+          showToast(err.message, 'error');
+        }
+      });
+    });
   }
 
   function renderReportDetailView() {
@@ -1212,6 +1529,7 @@
       navigate('laporan');
       return;
     }
+    const validation = getReportValidationSummary(rep);
 
     els.main.innerHTML = `
       <div class="page-header">
@@ -1245,7 +1563,22 @@
         </div>
       </div>
 
-      <div class="tab-bar">
+      <div class="stats-grid">
+        <div class="stat-box">
+          <div class="stat-value" style="color:var(--success);">${validation?.validated ?? '-'}</div>
+          <div class="stat-label">Sudah divalidasi</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-value" style="color:var(--warning);">${validation?.pending ?? '-'}</div>
+          <div class="stat-label">Belum divalidasi</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-value" style="color:var(--primary);">${validation ? `${validation.percentage}%` : '-'}</div>
+          <div class="stat-label">${validation ? 'Persentase validasi' : 'Data validasi belum tersedia'}</div>
+        </div>
+      </div>
+
+      <div class="tab-bar report-tab-bar">
         <button type="button" class="tab-btn ${
           state.activeReportTab === 'sesuai' ? 'active' : ''
         }" data-rep-tab="sesuai">Sesuai (${rep.summary.sesuai})</button>
@@ -1255,6 +1588,9 @@
         <button type="button" class="tab-btn ${
           state.activeReportTab === 'tidak_ada' ? 'active' : ''
         }" data-rep-tab="tidak_ada">Tidak Ada (${rep.summary.tidakAda})</button>
+        <button type="button" class="tab-btn ${
+          state.activeReportTab === 'master_skus' ? 'active' : ''
+        }" data-rep-tab="master_skus">SKU Input Data (${getReportMasterSkus(rep).length})</button>
       </div>
 
       <div id="report-tab-content"></div>
@@ -1546,12 +1882,15 @@
         parsed.duplicateInInput > 0 ? `(${parsed.duplicateInInput} duplikat input dihapus)` : '';
     }
 
-    skuArea.addEventListener('input', updatePreview);
+    skuArea.addEventListener('input', () => {
+      uppercaseInputValue(skuArea);
+      updatePreview();
+    });
 
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files?.[0];
       if (!file) return;
-      const text = await file.text();
+      const text = (await file.text()).toUpperCase();
       skuArea.value = skuArea.value ? `${skuArea.value}\n${text}` : text;
       updatePreview();
       fileInput.value = '';
